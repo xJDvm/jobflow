@@ -439,6 +439,61 @@ describe("Worker.kill", () => {
     await worker.stop();
   });
 
+  it("arms no heartbeat for a lease taken by a handler that kills the worker synchronously", async () => {
+    const sim = simulate({ leaseMs: 1_000 });
+    const id = enqueueOne(sim.queue, 0);
+    const manual = new ManualScheduler(sim.clock);
+    const timers = new ArmedTimerCounter(manual);
+    let started = 0;
+    const victim: Worker = new Worker(
+      sim.queue,
+      () => {
+        started += 1;
+        victim.kill();
+        return new Promise<void>(() => undefined);
+      },
+      { id: "victim", queue: "mail", heartbeatMs: 300, scheduler: timers },
+    );
+
+    victim.start();
+    await advanceSimulation(sim.clock, manual, 0);
+    expect(started).toBe(1);
+    expect(timers.armed).toBe(0);
+
+    // A heartbeat at 300, 600 or 900 would have renewed the lease past its expiry.
+    await advanceSimulation(sim.clock, manual, 10_000);
+    expect(timers.armed).toBe(0);
+    expect(sim.queue.get(id)?.state).toBe("running");
+
+    const survivor = sim.worker(async () => undefined, { id: "survivor", queue: "mail" });
+    survivor.start();
+    await advanceSimulation(sim.clock, manual, 0);
+    expect(sim.queue.get(id)).toMatchObject({ state: "succeeded", attempts: 2 });
+  });
+
+  it("claims nothing new after a handler kills the worker synchronously", async () => {
+    const sim = simulate({ leaseMs: 1_000 });
+    const ids = enqueueMany(sim.queue, 3);
+    const manual = new ManualScheduler(sim.clock);
+    const timers = new ArmedTimerCounter(manual);
+    let started = 0;
+    const victim: Worker = new Worker(
+      sim.queue,
+      () => {
+        started += 1;
+        victim.kill();
+        return new Promise<void>(() => undefined);
+      },
+      { id: "victim", queue: "mail", heartbeatMs: 300, scheduler: timers },
+    );
+
+    victim.start();
+    await advanceSimulation(sim.clock, manual, 0);
+    expect(started).toBe(1);
+    expect(timers.armed).toBe(0);
+    expect(statesOf(sim.queue, ids)).toEqual(["running", "queued", "queued"]);
+  });
+
   it("resolves stop() without waiting for a hanging handler", async () => {
     const sim = simulate();
     enqueueOne(sim.queue, 0);

@@ -223,7 +223,7 @@ export class Worker {
       return;
     }
     this.#cancelPollTimer();
-    while (this.#inFlight.size < this.#concurrency) {
+    while (this.#state === "running" && this.#inFlight.size < this.#concurrency) {
       const lease = this.#tryClaim();
       if (lease === null) {
         this.#cancelPoll = this.#scheduler.schedule(() => {
@@ -252,8 +252,14 @@ export class Worker {
       leaseLost: false,
       cancelHeartbeat: null,
     };
+    const execution = this.#execute(active);
+    // The handler may have called kill() synchronously, before the lease was
+    // registered. Then the lease must not be tracked and must not be renewed.
+    if (this.#state === "killed") {
+      return;
+    }
+    this.#inFlight.set(active, execution);
     this.#scheduleHeartbeat(active);
-    this.#inFlight.set(active, this.#execute(active));
   }
 
   async #execute(active: ActiveLease): Promise<void> {
@@ -316,6 +322,9 @@ export class Worker {
   }
 
   #heartbeat(active: ActiveLease): void {
+    if (this.#state === "killed") {
+      return;
+    }
     let live: boolean;
     try {
       live = this.#queue.heartbeat(active.lease) !== null;
