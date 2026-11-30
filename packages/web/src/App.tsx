@@ -1,15 +1,18 @@
 import type { ReactElement } from "react";
 
 import { ConnectionStatus } from "./ConnectionStatus";
+import { DeadLetter } from "./DeadLetter";
 import { LatencyTiles } from "./LatencyTiles";
 import { QueueDepth } from "./QueueDepth";
+import { StuckJobs } from "./StuckJobs";
 import { ThroughputChart } from "./ThroughputChart";
 import { WorkersTable } from "./WorkersTable";
 import { useStats } from "./useStats";
 
 /**
  * The dashboard page. It shows the connection state, then the queue depth,
- * latency, throughput and workers from the live `stats` events.
+ * latency, throughput, workers, stuck jobs and the dead-letter queue from the
+ * live `stats` events.
  */
 export function App(): ReactElement {
   const { status, stats, history } = useStats();
@@ -31,6 +34,8 @@ export function App(): ReactElement {
             <LatencyTiles latency={stats.latencyMs} />
             <ThroughputChart history={history} />
             <WorkersTable workers={stats.workers} />
+            <StuckJobs stuck={stats.queue.stuck} />
+            <DeadLetter deadCount={stats.queue.byState.dead} />
           </>
         )}
       </main>

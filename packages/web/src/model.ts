@@ -5,6 +5,7 @@
  */
 import {
   JOB_STATES,
+  type DeadJob,
   type LatencyPercentiles,
   type QueueSnapshot,
   type StateCounts,
@@ -19,6 +20,19 @@ export const MAX_EVENT_LENGTH = 64 * 1024;
 export const MAX_WORKERS = 64;
 /** Longest owner string accepted for a worker. */
 export const MAX_OWNER_LENGTH = 256;
+/**
+ * Largest `GET /api/dead` response accepted, in UTF-16 code units. Each job
+ * carries its payload (up to 64 KiB), so this is much larger than an event.
+ */
+export const MAX_DEAD_RESPONSE_LENGTH = 4 * 1024 * 1024;
+/** Most dead jobs accepted in one response; the server lists at most 200. */
+export const MAX_DEAD_JOBS = 200;
+/** Dead jobs requested per listing. */
+export const DEAD_PAGE_SIZE = 50;
+/** Longest last error accepted; the server keeps at most 1 KiB of it. */
+export const MAX_LAST_ERROR_LENGTH = 1024;
+/** Longest queue name accepted; the server allows 64 characters. */
+export const MAX_QUEUE_NAME_LENGTH = 64;
 /** Number of throughput samples kept for the chart, one per event (two minutes). */
 export const HISTORY_LENGTH = 120;
 /** Delay before the first reconnection attempt, in milliseconds. */
@@ -158,6 +172,47 @@ export function totalJobs(counts: StateCounts): number {
   return JOB_STATES.reduce((sum, state) => sum + counts[state], 0);
 }
 
+/**
+ * Parses the body of a `GET /api/dead` response. Returns `null` instead of
+ * throwing when the text is too long, is not JSON, has more than
+ * {@link MAX_DEAD_JOBS} jobs or a job does not have the expected shape. Unknown
+ * fields, the job payload among them, are ignored.
+ *
+ * @param text The response body as text.
+ * @returns The dead jobs, oldest first as the server lists them, or `null`.
+ */
+export function parseDeadJobs(text: string): DeadJob[] | null {
+  const value = readJson(text);
+  if (
+    !isRecord(value) ||
+    !Array.isArray(value.jobs) ||
+    value.jobs.length > MAX_DEAD_JOBS
+  ) {
+    return null;
+  }
+  const jobs: DeadJob[] = [];
+  for (const entry of value.jobs) {
+    const job = toDeadJob(entry);
+    if (job === null) {
+      return null;
+    }
+    jobs.push(job);
+  }
+  return jobs;
+}
+
+/**
+ * Tells whether the body of a `POST /api/dead/:id/retry` response confirms the
+ * retry, that is, it is an object with `retried: true`.
+ *
+ * @param text The response body as text.
+ * @returns `true` only for a confirmation.
+ */
+export function parseRetryAck(text: string): boolean {
+  const value = readJson(text);
+  return isRecord(value) && value.retried === true;
+}
+
 function toStatsEvent(value: unknown): StatsEvent | null {
   if (!isRecord(value)) {
     return null;
@@ -245,6 +300,52 @@ function toWorkerView(value: unknown): WorkerView | null {
     return null;
   }
   return { id, owner, state };
+}
+
+function toDeadJob(value: unknown): DeadJob | null {
+  if (!isRecord(value)) {
+    return null;
+  }
+  const { id, queue, attempts, maxAttempts, lastError, finishedAt } = value;
+  if (!isCount(id) || id < 1) {
+    return null;
+  }
+  if (
+    typeof queue !== "string" ||
+    queue.length === 0 ||
+    queue.length > MAX_QUEUE_NAME_LENGTH
+  ) {
+    return null;
+  }
+  if (!isCount(attempts) || !isCount(maxAttempts)) {
+    return null;
+  }
+  if (
+    lastError !== null &&
+    (typeof lastError !== "string" || lastError.length > MAX_LAST_ERROR_LENGTH)
+  ) {
+    return null;
+  }
+  if (finishedAt !== null && !isCount(finishedAt)) {
+    return null;
+  }
+  return { id, queue, attempts, maxAttempts, lastError, finishedAt };
+}
+
+/**
+ * Parses JSON text no longer than {@link MAX_DEAD_RESPONSE_LENGTH}. Returns
+ * `undefined` when the text cannot be used, which cannot be confused with a
+ * parsed value because JSON has no `undefined`.
+ */
+function readJson(text: string): unknown {
+  if (text.length > MAX_DEAD_RESPONSE_LENGTH) {
+    return undefined;
+  }
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
+  }
 }
 
 function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {

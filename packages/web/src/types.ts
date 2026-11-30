@@ -62,3 +62,19 @@ export interface ThroughputSample {
 
 /** Connection state of the event stream. */
 export type ConnectionStatus = "connecting" | "live" | "reconnecting";
+
+/** A job in the dead-letter queue, as listed by `GET /api/dead`. */
+export interface DeadJob {
+  /** Job identifier, a positive integer. */
+  readonly id: number;
+  /** Queue the job belongs to. */
+  readonly queue: string;
+  /** Attempts made so far. */
+  readonly attempts: number;
+  /** Attempts allowed before the job is dead. */
+  readonly maxAttempts: number;
+  /** Message of the last failure, or `null` when there is none. */
+  readonly lastError: string | null;
+  /** Epoch milliseconds at which the job became dead, or `null`. */
+  readonly finishedAt: number | null;
+}

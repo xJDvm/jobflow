@@ -319,6 +319,11 @@ th {
   color: var(--muted);
 }
 
+.error-text {
+  max-width: 28rem;
+  overflow-wrap: anywhere;
+}
+
 .actions {
   white-space: nowrap;
   text-align: right;
