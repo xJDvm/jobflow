@@ -1,7 +1,13 @@
 import { describe, expect, it } from "vitest";
 import fc from "fast-check";
 
-import { DEFAULT_HOST, DEFAULT_PORT, parsePort, readListenConfig } from "../src/config.js";
+import {
+  DEFAULT_HOST,
+  DEFAULT_PORT,
+  parsePort,
+  readDemoConfig,
+  readListenConfig,
+} from "../src/config.js";
 
 describe("readListenConfig", () => {
   it("uses 127.0.0.1 and port 8787 when the variables are unset or empty", () => {
@@ -68,6 +74,56 @@ describe("parsePort", () => {
           expect(() => parsePort(String(value))).toThrow(RangeError);
         },
       ),
+    );
+  });
+});
+
+describe("readDemoConfig", () => {
+  it("uses 3 workers, seed 1 and a queue limit of 50 when unset", () => {
+    expect(readDemoConfig({})).toEqual({ workers: 3, seed: 1, maxQueued: 50 });
+    expect(readDemoConfig({ DEMO_WORKERS: "", DEMO_SEED: "", DEMO_MAX_QUEUED: "" })).toEqual({
+      workers: 3,
+      seed: 1,
+      maxQueued: 50,
+    });
+  });
+
+  it("reads the three variables", () => {
+    expect(
+      readDemoConfig({ DEMO_WORKERS: "0", DEMO_SEED: "4294967295", DEMO_MAX_QUEUED: "1000" }),
+    ).toEqual({ workers: 0, seed: 4294967295, maxQueued: 1000 });
+    expect(readDemoConfig({ DEMO_WORKERS: "16" }).workers).toBe(16);
+  });
+
+  it.each([
+    ["DEMO_WORKERS", "17"],
+    ["DEMO_WORKERS", "-1"],
+    ["DEMO_WORKERS", "2.5"],
+    ["DEMO_SEED", "4294967296"],
+    ["DEMO_SEED", "-3"],
+    ["DEMO_MAX_QUEUED", "0"],
+    ["DEMO_MAX_QUEUED", "1001"],
+    ["DEMO_MAX_QUEUED", "ten"],
+  ])("rejects %s=%s with a message that names the variable", (name, raw) => {
+    let message = "";
+    try {
+      readDemoConfig({ [name]: raw });
+    } catch (error) {
+      message = error instanceof Error ? error.message : "";
+    }
+    expect(message).toMatch(new RegExp(`^${name} must be an integer from \\d+ to \\d+$`));
+  });
+
+  it("accepts every worker count from 0 to 16 and rejects the rest", () => {
+    fc.assert(
+      fc.property(fc.integer({ min: 0, max: 16 }), (workers) => {
+        expect(readDemoConfig({ DEMO_WORKERS: String(workers) }).workers).toBe(workers);
+      }),
+    );
+    fc.assert(
+      fc.property(fc.integer({ min: 17, max: 1_000_000 }), (workers) => {
+        expect(() => readDemoConfig({ DEMO_WORKERS: String(workers) })).toThrow(RangeError);
+      }),
     );
   });
 });

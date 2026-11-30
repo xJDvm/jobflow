@@ -1,55 +1,111 @@
 /**
- * Process entry point: opens the job database, serves the API and shuts down
- * cleanly on SIGINT or SIGTERM.
+ * Process entry point: opens the job database, runs the demo worker pool, serves
+ * the API and the metrics stream, and shuts down cleanly on SIGINT or SIGTERM.
  *
- * Environment: `HOST` (default 127.0.0.1), `PORT` (default 8787). The database
+ * Environment: `HOST` (default 127.0.0.1), `PORT` (default 8787), and the demo
+ * pool settings `DEMO_WORKERS`, `DEMO_SEED` and `DEMO_MAX_QUEUED` (see
+ * `config.ts`). `DEMO_WORKERS=0` runs the API without the demo. The database
  * lives at `./data/jobflow.db`, relative to the working directory.
  */
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 
-import { openDatabase, Queue } from "@jobflow/core";
+import { Metrics, openDatabase, Queue, systemClock } from "@jobflow/core";
 
-import { readListenConfig, type ListenConfig } from "./config.js";
+import {
+  readDemoConfig,
+  readListenConfig,
+  type DemoConfig,
+  type ListenConfig,
+} from "./config.js";
+import { DemoPool } from "./demo.js";
 import { createHttpServer } from "./http.js";
 import { createRouter } from "./routes.js";
+import { EventStream } from "./sse.js";
 
 const DB_PATH = "./data/jobflow.db";
+/** Lease duration of the queue; the demo pool reaps on a third of it. */
+const LEASE_MS = 30_000;
+/** Sliding window of the throughput and latency figures, in milliseconds. */
+const METRICS_WINDOW_MS = 10_000;
 
-function loadConfig(): ListenConfig {
+function loadConfig(): { listen: ListenConfig; demo: DemoConfig } {
   try {
-    return readListenConfig(process.env);
+    return { listen: readListenConfig(process.env), demo: readDemoConfig(process.env) };
   } catch (error) {
     console.error(error instanceof Error ? error.message : "invalid configuration");
     process.exit(1);
   }
 }
 
+function describeFailure(error: unknown): string {
+  return error instanceof Error ? error.name : "unknown error";
+}
+
 function start(): void {
-  const config = loadConfig();
+  const { listen, demo } = loadConfig();
   mkdirSync(dirname(DB_PATH), { recursive: true });
   const db = openDatabase(DB_PATH);
-  const queue = new Queue(db);
-  const server = createHttpServer(createRouter(queue), {
-    onError: (error) => {
-      console.error(
-        "request failed:",
-        error instanceof Error ? error.name : "unknown error",
-      );
+  const clock = systemClock;
+  const queue = new Queue(db, { clock, leaseMs: LEASE_MS });
+  const metrics = new Metrics({ windowMs: METRICS_WINDOW_MS });
+  const onBackgroundError = (error: unknown): void => {
+    console.error("background task failed:", describeFailure(error));
+  };
+
+  const pool =
+    demo.workers > 0
+      ? new DemoPool({
+          queue,
+          metrics,
+          clock,
+          workers: demo.workers,
+          seed: demo.seed,
+          maxQueued: demo.maxQueued,
+          leaseMs: LEASE_MS,
+          onError: onBackgroundError,
+        })
+      : null;
+  const events = new EventStream({
+    queue,
+    metrics,
+    clock,
+    workers: () => pool?.workers() ?? [],
+    onError: onBackgroundError,
+  });
+  const server = createHttpServer(
+    createRouter(queue, { events, demo: pool ?? undefined }),
+    {
+      onError: (error) => {
+        console.error("request failed:", describeFailure(error));
+      },
     },
+  );
+
+  const shutdown = async (): Promise<void> => {
+    events.close();
+    server.closeIdleConnections();
+    const serverClosed = new Promise<void>((resolve) => {
+      server.close(() => {
+        resolve();
+      });
+    });
+    await Promise.all([serverClosed, pool?.stop()]);
+    db.close();
+  };
+  process.once("SIGINT", () => {
+    void shutdown();
+  });
+  process.once("SIGTERM", () => {
+    void shutdown();
   });
 
-  const shutdown = (): void => {
-    server.close(() => {
-      db.close();
-    });
-    server.closeIdleConnections();
-  };
-  process.once("SIGINT", shutdown);
-  process.once("SIGTERM", shutdown);
-
-  server.listen(config.port, config.host, () => {
-    console.log(`jobflow API listening on http://${config.host}:${config.port}`);
+  pool?.start();
+  server.listen(listen.port, listen.host, () => {
+    console.log(`jobflow API listening on http://${listen.host}:${listen.port}`);
+    if (pool !== null) {
+      console.log(`demo pool running with ${demo.workers} workers`);
+    }
   });
 }
 

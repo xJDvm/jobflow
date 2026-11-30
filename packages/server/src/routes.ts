@@ -17,8 +17,14 @@
  * - `GET /api/stats` -> 200 queue statistics.
  * - `GET /api/dead?queue=&limit=` -> 200 `{ jobs }`.
  * - `POST /api/dead/:id/retry` -> 200 `{ retried: true }`, 404 or 409 otherwise.
+ *
+ * Optional services add these routes (see {@link RouterServices}):
+ * - `GET /api/events` -> `text/event-stream` of metrics, see `sse.ts`.
+ * - `POST /api/workers/:id/kill` -> 200 `{ worker }`, 404 unknown worker,
+ *   409 when the worker is already dead or the demo is stopped.
+ * - `POST /api/workers/:id/restart` -> 200 `{ worker }`, 404 or 409 as above.
  */
-import type { IncomingMessage } from "node:http";
+import type { IncomingMessage, ServerResponse } from "node:http";
 
 import {
   InvalidJobError,
@@ -27,10 +33,14 @@ import {
   type Queue,
 } from "@jobflow/core";
 
+import type { DemoPool, WorkerRejection, WorkerView } from "./demo.js";
 import { HttpError, readJsonBody, sendJson, type RequestHandler } from "./http.js";
+import type { EventStream } from "./sse.js";
 
 /** Largest decimal job id accepted in a path, well inside the safe integer range. */
 const ID_PATTERN = /^[1-9][0-9]{0,15}$/;
+/** Largest decimal worker slot accepted in a path; the pool enforces its own size. */
+const WORKER_ID_PATTERN = /^[1-9][0-9]{0,2}$/;
 /** `limit` query parameter: at most four digits; the queue enforces the 1..200 range. */
 const LIMIT_PATTERN = /^[0-9]{1,4}$/;
 
@@ -46,13 +56,31 @@ interface RouteContext {
   readonly queue: Queue;
 }
 
+/** A route that answers with a JSON reply. */
 interface Route {
   readonly method: "GET" | "POST";
   readonly pattern: RegExp;
   readonly handle: (context: RouteContext) => Promise<Reply>;
 }
 
-const ROUTES: readonly Route[] = [
+/** A route that takes over the response, such as an event stream. */
+interface StreamRoute {
+  readonly method: "GET";
+  readonly pattern: RegExp;
+  readonly stream: (res: ServerResponse) => void;
+}
+
+type Entry = Route | StreamRoute;
+
+/** Optional services that add routes to the API. A missing service has no routes. */
+export interface RouterServices {
+  /** Served at `GET /api/events`. */
+  readonly events?: EventStream;
+  /** Served at `POST /api/workers/:id/kill` and `.../restart`. */
+  readonly demo?: DemoPool;
+}
+
+const CORE_ROUTES: readonly Entry[] = [
   { method: "POST", pattern: /^\/api\/jobs$/, handle: enqueueJob },
   { method: "POST", pattern: /^\/api\/jobs\/claim$/, handle: claimJob },
   { method: "GET", pattern: /^\/api\/jobs\/([^/]+)$/, handle: getJob },
@@ -78,12 +106,17 @@ const ROUTES: readonly Route[] = [
  * answers 500 without details.
  *
  * @param queue The queue that serves the requests.
+ * @param services Optional services whose routes are added to the API.
  * @returns A handler for {@link createHttpServer}.
  */
-export function createRouter(queue: Queue): RequestHandler {
+export function createRouter(
+  queue: Queue,
+  services: RouterServices = {},
+): RequestHandler {
+  const routes = buildRoutes(services);
   return async (req, res) => {
     const url = new URL(req.url ?? "/", "http://localhost");
-    const candidates = ROUTES.flatMap((route) => {
+    const candidates = routes.flatMap((route) => {
       const match = route.pattern.exec(url.pathname);
       return match === null ? [] : [{ route, params: match.slice(1) }];
     });
@@ -97,8 +130,13 @@ export function createRouter(queue: Queue): RequestHandler {
         allow,
       });
     }
+    const { route } = found;
+    if ("stream" in route) {
+      route.stream(res);
+      return;
+    }
     try {
-      const reply = await found.route.handle({
+      const reply = await route.handle({
         req,
         url,
         params: found.params,
@@ -109,6 +147,57 @@ export function createRouter(queue: Queue): RequestHandler {
       throw toHttpError(error);
     }
   };
+}
+
+function buildRoutes(services: RouterServices): readonly Entry[] {
+  const routes: Entry[] = [...CORE_ROUTES];
+  const { demo, events } = services;
+  if (demo !== undefined) {
+    routes.push(
+      {
+        method: "POST",
+        pattern: /^\/api\/workers\/([^/]+)\/kill$/,
+        handle: (context) => killWorker(demo, context),
+      },
+      {
+        method: "POST",
+        pattern: /^\/api\/workers\/([^/]+)\/restart$/,
+        handle: (context) => restartWorker(demo, context),
+      },
+    );
+  }
+  if (events !== undefined) {
+    routes.push({
+      method: "GET",
+      pattern: /^\/api\/events$/,
+      stream: (res) => {
+        events.handle(res);
+      },
+    });
+  }
+  return routes;
+}
+
+async function killWorker(demo: DemoPool, context: RouteContext): Promise<Reply> {
+  return workerReply(demo.kill(workerIdParam(context)));
+}
+
+async function restartWorker(demo: DemoPool, context: RouteContext): Promise<Reply> {
+  return workerReply(demo.restart(workerIdParam(context)));
+}
+
+function workerReply(result: WorkerView | WorkerRejection): Reply {
+  if (result === "unknown") {
+    throw new HttpError(404, "unknown_worker", "no demo worker has this id");
+  }
+  if (result === "conflict") {
+    throw new HttpError(
+      409,
+      "worker_state_conflict",
+      "the worker is already in the requested state, or the demo is stopped",
+    );
+  }
+  return { status: 200, body: { worker: result } };
 }
 
 function toHttpError(error: unknown): unknown {
@@ -292,6 +381,14 @@ function requireToken(fields: Fields): number {
     throw badRequest("invalid_body", "token must be a positive integer");
   }
   return token;
+}
+
+function workerIdParam(context: RouteContext): number {
+  const raw = context.params[0] ?? "";
+  if (!WORKER_ID_PATTERN.test(raw)) {
+    throw badRequest("invalid_id", "worker id must be a positive integer");
+  }
+  return Number(raw);
 }
 
 function idParam(context: RouteContext): number {
