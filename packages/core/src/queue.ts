@@ -145,6 +145,18 @@ const RETRY_DEAD_JOB = `
   WHERE id = ? AND state = 'dead'
   RETURNING id
 `;
+/**
+ * Counts jobs per queue and state in one read, and counts the running jobs
+ * whose lease has expired at the bound time. Expiry uses the same `<= now`
+ * boundary as reclaim.
+ */
+const SELECT_STATS = `
+  SELECT queue, state, COUNT(*) AS jobs,
+         SUM(CASE WHEN state = 'running' AND lease_expires_at <= ? THEN 1 ELSE 0 END) AS stuck
+  FROM jobs
+  GROUP BY queue, state
+  ORDER BY queue, state
+`;
 
 /** Configuration of a {@link Queue}. Every field is optional. */
 export interface QueueOptions {
@@ -229,6 +241,30 @@ export interface Lease {
  * delay, `dead` if its attempts are exhausted, `stale` if the lease was lost.
  */
 export type FailOutcome = "retry" | "dead" | "stale";
+
+/** Number of jobs in each lifecycle state. Every state is present, zero when empty. */
+export type StateCounts = Record<JobState, number>;
+
+/** Job counts of one queue, from {@link QueueStats.byQueue}. */
+export interface QueueCounts {
+  /** Queue name. */
+  queue: string;
+  /** Jobs of this queue in each state. */
+  counts: StateCounts;
+}
+
+/** Snapshot of the queue returned by {@link Queue.stats}. */
+export interface QueueStats {
+  /** Jobs in each state, summed over all queues. `byState.dead` is the dead-letter count. */
+  byState: StateCounts;
+  /** Jobs in each state per queue, for every queue that has jobs, sorted by name. */
+  byQueue: QueueCounts[];
+  /**
+   * Running jobs whose lease had expired at the time of the snapshot but were
+   * not yet reclaimed. Reading the stats never reclaims them.
+   */
+  stuck: number;
+}
 
 /** Event types recorded in `job_events`. */
 type EventType =
@@ -623,6 +659,42 @@ export class Queue {
       return true;
     });
   }
+
+  /**
+   * Summarizes the jobs by state, by queue and as stuck. The snapshot is one
+   * read-only SQL statement, so it sees a consistent state of the database. It
+   * does not reclaim anything.
+   *
+   * @param now Epoch milliseconds used to decide which leases have expired.
+   *   Default: the clock's current time.
+   * @returns The counts. Every state appears in `byState`, even at zero.
+   * @throws InvalidJobError if `now` is not a safe integer.
+   */
+  stats(now?: number): QueueStats {
+    const at = safeInteger(now ?? this.#options.clock.now(), "now");
+    const rows = this.#db.prepare(SELECT_STATS).all(at);
+    const byState = emptyCounts();
+    const byQueue: QueueCounts[] = [];
+    let stuck = 0;
+    for (const row of rows) {
+      const queue = readText(row, "queue");
+      const state = readState(row);
+      const jobs = readInteger(row, "jobs");
+      stuck += readInteger(row, "stuck");
+      byState[state] += jobs;
+      let entry = byQueue[byQueue.length - 1];
+      if (entry === undefined || entry.queue !== queue) {
+        entry = { queue, counts: emptyCounts() };
+        byQueue.push(entry);
+      }
+      entry.counts[state] += jobs;
+    }
+    return { byState, byQueue, stuck };
+  }
+}
+
+function emptyCounts(): StateCounts {
+  return { queued: 0, running: 0, succeeded: 0, dead: 0 };
 }
 
 /**
