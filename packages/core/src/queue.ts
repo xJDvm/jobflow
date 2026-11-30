@@ -69,6 +69,42 @@ const INSERT_TYPED_EVENT = `
 /** Guards on the lease: the row must still be running under this fencing token. */
 const SELECT_RUNNING_LEASE =
   "SELECT * FROM jobs WHERE id = ? AND state = 'running' AND lease_token = ?";
+/** Extends a lease only while it is still live (not expired, same token). */
+const HEARTBEAT_JOB = `
+  UPDATE jobs
+  SET lease_expires_at = ?, updated_at = ?
+  WHERE id = ? AND state = 'running' AND lease_token = ? AND lease_expires_at > ?
+  RETURNING lease_expires_at
+`;
+const SELECT_EXPIRED_LEASES = `
+  SELECT id, queue, lease_owner, lease_token, attempts, max_attempts
+  FROM jobs
+  WHERE state = 'running' AND lease_expires_at <= ?
+  ORDER BY id
+`;
+const SELECT_EXPIRED_LEASES_IN_QUEUE = `
+  SELECT id, queue, lease_owner, lease_token, attempts, max_attempts
+  FROM jobs
+  WHERE state = 'running' AND lease_expires_at <= ? AND queue = ?
+  ORDER BY id
+`;
+/** Returns an expired job to `queued` and clears its lease owner and expiry. */
+const REQUEUE_EXPIRED_JOB = `
+  UPDATE jobs
+  SET state = 'queued', run_at = ?, lease_owner = NULL, lease_expires_at = NULL, updated_at = ?
+  WHERE id = ? AND state = 'running'
+`;
+/**
+ * Moves an expired job whose attempts are exhausted to `dead`. An error already
+ * recorded by an earlier failed attempt is kept; `'lease expired'` fills it
+ * only when there is none.
+ */
+const EXPIRE_JOB_TO_DEAD = `
+  UPDATE jobs
+  SET state = 'dead', lease_expires_at = NULL, last_error = COALESCE(last_error, ?),
+      finished_at = ?, updated_at = ?
+  WHERE id = ? AND state = 'running'
+`;
 const ACK_JOB = `
   UPDATE jobs
   SET state = 'succeeded', lease_expires_at = NULL, finished_at = ?, updated_at = ?
@@ -194,8 +230,12 @@ type EventType =
   | "claimed"
   | "acked"
   | "failed"
+  | "expired"
   | "dead"
   | "retried";
+
+/** Error message stored in `last_error` when an expired lease exhausts the job's attempts. */
+const LEASE_EXPIRED_ERROR = "lease expired";
 
 /** Thrown when an input fails validation (names, keys, numbers, payload shape). */
 export class InvalidJobError extends Error {
@@ -225,6 +265,26 @@ export class PayloadTooLargeError extends Error {
     this.name = "PayloadTooLargeError";
     this.bytes = bytes;
     this.limit = limit;
+  }
+}
+
+/**
+ * Thrown by callers that find their lease gone (for example a worker whose
+ * heartbeat returned `null`) and must abandon the job. The queue itself reports
+ * lost leases through return values and does not throw this error.
+ */
+export class LeaseLostError extends Error {
+  /** Identifier of the job whose lease was lost. */
+  readonly jobId: number;
+
+  /**
+   * @param jobId Identifier of the job whose lease was lost.
+   * @param options Standard error options, such as `cause`.
+   */
+  constructor(jobId: number, options?: ErrorOptions) {
+    super(`lease on job ${jobId} was lost`, options);
+    this.name = "LeaseLostError";
+    this.jobId = jobId;
   }
 }
 
@@ -327,6 +387,11 @@ export class Queue {
    * `run_at`, then id. Claiming sets it to `running`, increments `attempts`,
    * assigns a fresh fencing token and records a `claimed` event.
    *
+   * Before selecting, the same transaction reclaims the queue's expired leases
+   * (see {@link Queue.reclaimExpired}), so a job whose worker died is claimable
+   * in the same call that observes it. The order is reclaim, then select, then
+   * lease; the whole sequence is one `BEGIN IMMEDIATE` transaction.
+   *
    * @param queue Queue name matching `^[a-z0-9_-]{1,64}$`.
    * @param owner Name of the claiming worker, 1 to 128 characters.
    * @returns The lease, or `null` if no job is claimable in the queue.
@@ -340,6 +405,7 @@ export class Queue {
     const expiresAt = safeInteger(now + this.#options.leaseMs, "lease expiry");
 
     return runImmediate(this.#db, () => {
+      reclaimExpiredLeases(this.#db, now, name);
       const row = this.#db
         .prepare(CLAIM_JOB)
         .get(worker, expiresAt, now, name, now);
@@ -362,6 +428,29 @@ export class Queue {
         payload: job.payload,
         queue: job.queue,
       };
+    });
+  }
+
+  /**
+   * Extends a live lease to `now + leaseMs`. The lease is live while the job is
+   * `running` under the given fencing token and its expiry is still in the
+   * future. A heartbeat that arrives exactly at the expiry instant is too late.
+   * Heartbeats do not add events to `job_events`.
+   *
+   * @param lease The job id and fencing token of the lease to extend.
+   * @returns The new expiry in epoch milliseconds, or `null` if the lease is
+   *   no longer live (expired, reclaimed or superseded). Nothing changes then.
+   * @throws InvalidJobError if `now + leaseMs` is not a safe integer.
+   */
+  heartbeat(lease: Pick<Lease, "jobId" | "token">): number | null {
+    const now = this.#options.clock.now();
+    const expiresAt = safeInteger(now + this.#options.leaseMs, "lease expiry");
+
+    return runImmediate<number | null>(this.#db, () => {
+      const row = this.#db
+        .prepare(HEARTBEAT_JOB)
+        .get(expiresAt, now, lease.jobId, lease.token, now);
+      return row === undefined ? null : readInteger(row, "lease_expires_at");
     });
   }
 
@@ -465,6 +554,27 @@ export class Queue {
       );
       return "dead";
     });
+  }
+
+  /**
+   * Takes back the leases that expired without an ack or fail (a crashed or
+   * stalled worker). Each running job whose `lease_expires_at <= now` is
+   * requeued with `run_at = now` and its lease owner and expiry cleared, or moved
+   * to `dead` if `attempts >= max_attempts`. The fencing token is kept, so the
+   * next lease gets a higher one and the old holder's writes are rejected. Each
+   * reclaimed job records an `expired` event; a job that goes dead also records
+   * a `dead` event, as {@link Queue.fail} does.
+   *
+   * @param queue Restrict the reclaim to one queue. Omit it to reclaim in all queues.
+   * @returns The number of jobs reclaimed.
+   * @throws InvalidJobError if the queue name is invalid.
+   */
+  reclaimExpired(queue?: string): number {
+    const now = this.#options.clock.now();
+    const name = queue === undefined ? undefined : validateQueueName(queue);
+    return runImmediate(this.#db, () =>
+      reclaimExpiredLeases(this.#db, now, name),
+    );
   }
 
   /**
@@ -650,6 +760,37 @@ function recordEvent(
   detail: string | null,
 ): void {
   db.prepare(INSERT_TYPED_EVENT).run(jobId, type, worker, token, at, detail);
+}
+
+/**
+ * Reclaims expired leases of one queue, or of all queues when `queue` is
+ * undefined. Must run inside the caller's transaction. Rows are read first and
+ * then updated one by one, so each job gets its own `expired` event with the
+ * owner and token of the lease that expired.
+ * @returns The number of jobs reclaimed.
+ */
+function reclaimExpiredLeases(
+  db: DatabaseSync,
+  now: number,
+  queue: string | undefined,
+): number {
+  const rows =
+    queue === undefined
+      ? db.prepare(SELECT_EXPIRED_LEASES).all(now)
+      : db.prepare(SELECT_EXPIRED_LEASES_IN_QUEUE).all(now, queue);
+  for (const row of rows) {
+    const id = readInteger(row, "id");
+    const owner = readNullable(row, "lease_owner", readText);
+    const token = readNullable(row, "lease_token", readInteger);
+    recordEvent(db, id, "expired", owner, token, now, null);
+    if (readInteger(row, "attempts") < readInteger(row, "max_attempts")) {
+      db.prepare(REQUEUE_EXPIRED_JOB).run(now, now, id);
+    } else {
+      db.prepare(EXPIRE_JOB_TO_DEAD).run(LEASE_EXPIRED_ERROR, now, now, id);
+      recordEvent(db, id, "dead", owner, token, now, null);
+    }
+  }
+  return rows.length;
 }
 
 function safeInteger(value: unknown, name: string): number {
