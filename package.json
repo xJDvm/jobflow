@@ -14,7 +14,8 @@
     "typecheck": "tsc -p tsconfig.json && npm run typecheck --workspaces --if-present",
     "lint": "eslint .",
     "test": "vitest run",
-    "build": "npm run build --workspaces --if-present"
+    "build": "npm run build --workspaces --if-present",
+    "dev": "npm run build -w @jobflow/core -w @jobflow/server && node scripts/dev.mjs"
   },
   "devDependencies": {
     "@eslint/js": "10.0.1",
