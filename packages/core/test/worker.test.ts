@@ -13,6 +13,7 @@ import {
   Worker,
   type Handler,
   type QueueOptions,
+  type Scheduler,
   type WorkerOptions,
 } from "../src/index.js";
 
@@ -62,6 +63,39 @@ function gate(): { wait: Promise<void>; open: () => void } {
     open = resolve;
   });
   return { wait, open };
+}
+
+/** Scheduler decorator that counts the timers armed and not yet fired or cancelled. */
+class ArmedTimerCounter implements Scheduler {
+  readonly #inner: Scheduler;
+  #armed = 0;
+
+  constructor(inner: Scheduler) {
+    this.#inner = inner;
+  }
+
+  get armed(): number {
+    return this.#armed;
+  }
+
+  schedule(callback: () => void, delayMs: number): () => void {
+    this.#armed += 1;
+    let pending = true;
+    const release = (): void => {
+      if (pending) {
+        pending = false;
+        this.#armed -= 1;
+      }
+    };
+    const cancel = this.#inner.schedule(() => {
+      release();
+      callback();
+    }, delayMs);
+    return () => {
+      release();
+      cancel();
+    };
+  }
 }
 
 function enqueueOne(queue: Queue, payload: number): number {
@@ -374,6 +408,35 @@ describe("Worker.kill", () => {
     await sim.advance(0);
     expect(victim.counters).toMatchObject({ acked: 0, failed: 0, staleAcks: 0, staleFails: 0 });
     expect(sim.queue.get(id)?.state).toBe("succeeded");
+  });
+
+  it("forgets a hanging in-flight job and cancels its heartbeat after kill", async () => {
+    const sim = simulate({ leaseMs: 1_000 });
+    const id = enqueueOne(sim.queue, 0);
+    const manual = new ManualScheduler(sim.clock);
+    const timers = new ArmedTimerCounter(manual);
+    let started = 0;
+    const worker = new Worker(
+      sim.queue,
+      () => {
+        started += 1;
+        return new Promise<void>(() => undefined);
+      },
+      { id: "victim", queue: "mail", heartbeatMs: 300, scheduler: timers },
+    );
+
+    worker.start();
+    await advanceSimulation(sim.clock, manual, 0);
+    expect(started).toBe(1);
+    expect(timers.armed).toBe(1);
+
+    worker.kill();
+    expect(timers.armed).toBe(0);
+
+    await advanceSimulation(sim.clock, manual, 10_000);
+    expect(started).toBe(1);
+    expect(sim.queue.get(id)?.state).toBe("running");
+    await worker.stop();
   });
 
   it("resolves stop() without waiting for a hanging handler", async () => {

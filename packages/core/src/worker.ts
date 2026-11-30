@@ -25,6 +25,11 @@ export interface HandlerContext {
 /**
  * Work performed for one job. Resolving acknowledges the job; rejecting fails
  * it with the error message.
+ *
+ * The handler MUST either settle its promise or respect `context.signal`. A
+ * handler that never settles and ignores the signal keeps its lease alive
+ * through heartbeats indefinitely and holds one concurrency slot. The worker
+ * does not impose a timeout; a handler that needs one must enforce it itself.
  */
 export type Handler = (
   payload: unknown,
@@ -110,6 +115,10 @@ interface ActiveLease {
  * finishes the in-flight jobs and claims nothing new. {@link Worker.kill}
  * simulates a crash: no further heartbeats, acks or fails, so the leases expire
  * and are reclaimed.
+ *
+ * Every handler must either settle or respect its signal. A handler that hangs
+ * without observing the signal keeps its lease renewed by heartbeats, occupies
+ * a concurrency slot, and makes {@link Worker.stop} wait forever.
  */
 export class Worker {
   readonly #queue: Queue;
@@ -175,8 +184,10 @@ export class Worker {
 
   /**
    * Gracefully stops the worker. No new jobs are claimed; the promise resolves
-   * once every in-flight job has been acked or failed (or its lease lost). After
-   * {@link Worker.kill} it resolves at once without waiting.
+   * once every in-flight job has been acked or failed (or its lease lost). It
+   * waits for every in-flight handler, so a handler that neither settles nor
+   * respects its signal blocks it indefinitely. After {@link Worker.kill} it
+   * resolves at once without waiting.
    */
   async stop(): Promise<void> {
     if (this.#state === "killed") {
@@ -192,7 +203,8 @@ export class Worker {
   /**
    * Simulates a crash. Heartbeats stop, the in-flight handlers are aborted, and
    * their results are never acked or failed, so the leases expire on their own
-   * and the queue reclaims the jobs. Returns immediately.
+   * and the queue reclaims the jobs. Returns immediately. Handlers that ignore
+   * their signal keep running in the background, but the worker forgets them.
    */
   kill(): void {
     this.#state = "killed";
@@ -202,6 +214,7 @@ export class Worker {
       active.cancelHeartbeat = null;
       active.controller.abort(new Error("worker was killed"));
     }
+    this.#inFlight.clear();
   }
 
   /** Claims jobs until the concurrency limit is reached or the queue is empty. */
