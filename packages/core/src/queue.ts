@@ -15,7 +15,8 @@ const DEFAULT_MAX_PAYLOAD_BYTES = 64 * 1024;
 const DEFAULT_BACKOFF: BackoffPolicy = { baseMs: 1_000, capMs: 60_000 };
 
 const QUEUE_NAME_PATTERN = /^[a-z0-9_-]{1,64}$/;
-const MAX_KEY_CHARACTERS = 128;
+/** Longest idempotency key and lease owner, in Unicode code points. */
+const MAX_TEXT_CHARACTERS = 128;
 
 const INSERT_JOB = `
   INSERT INTO jobs (queue, payload, priority, state, attempts, max_attempts, run_at, idempotency_key, created_at, updated_at)
@@ -27,6 +28,32 @@ const SELECT_JOB_BY_KEY = "SELECT * FROM jobs WHERE queue = ? AND idempotency_ke
 const INSERT_EVENT = `
   INSERT INTO job_events (job_id, type, worker, token, at, detail)
   VALUES (?, 'enqueued', NULL, NULL, ?, NULL)
+`;
+/**
+ * Picks the first claimable job of a queue and leases it in one statement. The
+ * subquery applies the claim order; the outer guard keeps the update
+ * conditional on the job still being queued.
+ */
+const CLAIM_JOB = `
+  UPDATE jobs
+  SET state = 'running',
+      attempts = attempts + 1,
+      lease_token = COALESCE(lease_token, 0) + 1,
+      lease_owner = ?,
+      lease_expires_at = ?,
+      updated_at = ?
+  WHERE id = (
+    SELECT id FROM jobs
+    WHERE queue = ? AND state = 'queued' AND run_at <= ?
+    ORDER BY priority DESC, run_at ASC, id ASC
+    LIMIT 1
+  )
+    AND state = 'queued'
+  RETURNING *
+`;
+const INSERT_CLAIM_EVENT = `
+  INSERT INTO job_events (job_id, type, worker, token, at, detail)
+  VALUES (?, 'claimed', ?, ?, ?, NULL)
 `;
 
 /** Configuration of a {@link Queue}. Every field is optional. */
@@ -84,6 +111,27 @@ export interface Job {
   createdAt: number;
   updatedAt: number;
   finishedAt: number | null;
+}
+
+/**
+ * A job leased to one worker. The `token` is the fencing token of this attempt:
+ * later writes that carry an older token must be rejected.
+ */
+export interface Lease {
+  /** Identifier of the leased job. */
+  jobId: number;
+  /** Fencing token of this lease. Strictly increases across leases of a job. */
+  token: number;
+  /** Worker that holds the lease. */
+  owner: string;
+  /** Epoch milliseconds after which the lease may be reclaimed. */
+  expiresAt: number;
+  /** Attempt number of this lease, counted from 1. */
+  attempt: number;
+  /** Decoded payload of the job. */
+  payload: unknown;
+  /** Queue the job belongs to. */
+  queue: string;
 }
 
 /** Thrown when an input fails validation (names, keys, numbers, payload shape). */
@@ -180,7 +228,8 @@ export class Queue {
       input.maxAttempts ?? this.#options.maxAttempts,
       "maxAttempts",
     );
-    const key = input.idempotencyKey === undefined ? null : validateKey(input.idempotencyKey);
+    const key =
+      input.idempotencyKey === undefined ? null : validateText(input.idempotencyKey, "idempotencyKey");
 
     return runImmediate(this.#db, () => {
       if (key !== null) {
@@ -198,6 +247,46 @@ export class Queue {
       const job = rowToJob(row);
       this.#db.prepare(INSERT_EVENT).run(job.id, now);
       return { job, created: true };
+    });
+  }
+
+  /**
+   * Leases the next claimable job of a queue to `owner`. The job is the first
+   * `queued` row with `run_at <= now` ordered by priority (higher first), then
+   * `run_at`, then id. Claiming sets it to `running`, increments `attempts`,
+   * assigns a fresh fencing token and records a `claimed` event.
+   *
+   * @param queue Queue name matching `^[a-z0-9_-]{1,64}$`.
+   * @param owner Name of the claiming worker, 1 to 128 characters.
+   * @returns The lease, or `null` if no job is claimable in the queue.
+   * @throws InvalidJobError if the queue name or owner is invalid, or the lease
+   *   expiry is not a safe integer.
+   */
+  claim(queue: string, owner: string): Lease | null {
+    const now = this.#options.clock.now();
+    const name = validateQueueName(queue);
+    const worker = validateText(owner, "owner");
+    const expiresAt = safeInteger(now + this.#options.leaseMs, "lease expiry");
+
+    return runImmediate(this.#db, () => {
+      const row = this.#db.prepare(CLAIM_JOB).get(worker, expiresAt, now, name, now);
+      if (row === undefined) {
+        return null;
+      }
+      const job = rowToJob(row);
+      if (job.leaseToken === null) {
+        throw new Error("claimed job has no lease token");
+      }
+      this.#db.prepare(INSERT_CLAIM_EVENT).run(job.id, worker, job.leaseToken, now);
+      return {
+        jobId: job.id,
+        token: job.leaseToken,
+        owner: worker,
+        expiresAt,
+        attempt: job.attempts,
+        payload: job.payload,
+        queue: job.queue,
+      };
     });
   }
 
@@ -238,14 +327,18 @@ function validateQueueName(value: unknown): string {
   return value;
 }
 
-function validateKey(value: unknown): string {
+/**
+ * Checks a short free-text field (idempotency key, lease owner): a string of
+ * 1 to {@link MAX_TEXT_CHARACTERS} code points.
+ */
+function validateText(value: unknown, name: string): string {
   if (typeof value !== "string") {
-    throw new InvalidJobError("idempotencyKey must be a string");
+    throw new InvalidJobError(`${name} must be a string`);
   }
   const characters = Array.from(value).length;
-  if (characters < 1 || characters > MAX_KEY_CHARACTERS) {
+  if (characters < 1 || characters > MAX_TEXT_CHARACTERS) {
     throw new InvalidJobError(
-      `idempotencyKey must have between 1 and ${MAX_KEY_CHARACTERS} characters, got ${characters}`,
+      `${name} must have between 1 and ${MAX_TEXT_CHARACTERS} characters, got ${characters}`,
     );
   }
   return value;
