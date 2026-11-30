@@ -4,3 +4,4 @@ export const VERSION = "0.1.0";
 export * from "./backoff.js";
 export * from "./clock.js";
 export * from "./random.js";
+export * from "./schema.js";
