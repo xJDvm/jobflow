@@ -29,6 +29,11 @@ export const SSE_RETRY_MS = 2_000;
 export const STATS_INTERVAL_MS = 1_000;
 /** Interval between keepalive comments (design §3.3). */
 export const KEEPALIVE_INTERVAL_MS = 15_000;
+/**
+ * Unsent bytes a client may fall behind by before it is disconnected. A client
+ * that does not read keeps its buffer growing; past this point it is dropped.
+ */
+export const MAX_BUFFERED_BYTES = 256 * 1024;
 
 const KEEPALIVE_FRAME = ": ping\n\n";
 const SSE_HEADERS = {
@@ -180,10 +185,19 @@ export class EventStream {
     this.#stopKeepalive = null;
   }
 
+  /**
+   * Writes the frame to every client that has not ended. A client whose unsent
+   * buffer exceeds {@link MAX_BUFFERED_BYTES} is destroyed; its `close` event
+   * then removes it from the set.
+   */
   #broadcast(frame: string): void {
     for (const res of this.#clients) {
-      if (!res.writableEnded) {
-        res.write(frame);
+      if (res.writableEnded) {
+        continue;
+      }
+      const flushed = res.write(frame);
+      if (!flushed && res.writableLength > MAX_BUFFERED_BYTES) {
+        res.destroy();
       }
     }
   }

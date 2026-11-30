@@ -28,6 +28,8 @@ const DB_PATH = "./data/jobflow.db";
 const LEASE_MS = 30_000;
 /** Sliding window of the throughput and latency figures, in milliseconds. */
 const METRICS_WINDOW_MS = 10_000;
+/** Time a shutdown may take before the process exits anyway, in milliseconds. */
+const FORCED_EXIT_MS = 10_000;
 
 function loadConfig(): { listen: ListenConfig; demo: DemoConfig } {
   try {
@@ -83,6 +85,11 @@ function start(): void {
   );
 
   const shutdown = async (): Promise<void> => {
+    // Unref'd so that it never keeps a finished process alive.
+    const forcedExit = setTimeout(() => {
+      process.exit(1);
+    }, FORCED_EXIT_MS);
+    forcedExit.unref();
     events.close();
     server.closeIdleConnections();
     const serverClosed = new Promise<void>((resolve) => {
@@ -92,6 +99,7 @@ function start(): void {
     });
     await Promise.all([serverClosed, pool?.stop()]);
     db.close();
+    clearTimeout(forcedExit);
   };
   process.once("SIGINT", () => {
     void shutdown();

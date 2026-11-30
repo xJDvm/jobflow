@@ -1,11 +1,84 @@
+import { EventEmitter } from "node:events";
+import type { ServerResponse } from "node:http";
+import type { DatabaseSync } from "node:sqlite";
+
 import { afterEach, describe, expect, it } from "vitest";
 
-import { KEEPALIVE_INTERVAL_MS, MAX_SSE_CLIENTS, SSE_RETRY_MS } from "../src/sse.js";
+import { Metrics, openDatabase, Queue } from "@jobflow/core";
+
+import {
+  EventStream,
+  KEEPALIVE_INTERVAL_MS,
+  MAX_BUFFERED_BYTES,
+  MAX_SSE_CLIENTS,
+  SSE_RETRY_MS,
+  STATS_INTERVAL_MS,
+} from "../src/sse.js";
 
 import { closeServices, startService } from "./support/service.js";
+import { SimulatedTime } from "./support/simulated-time.js";
 import { statsEvents, StreamReader, waitUntil } from "./support/stream.js";
 
 afterEach(closeServices);
+
+/** Options of {@link FakeResponse}. */
+interface FakeOptions {
+  /** What `write` reports: `false` means the client is not keeping up. */
+  readonly flushed: boolean;
+  /** Bytes each write adds to the unsent buffer. */
+  readonly growth: number;
+}
+
+/**
+ * Stands in for a `ServerResponse` whose client reads at a chosen pace. Its
+ * unsent buffer is a plain number that tests may set directly.
+ */
+class FakeResponse extends EventEmitter {
+  writableEnded = false;
+  writableLength = 0;
+  destroyed = false;
+  readonly #options: FakeOptions;
+
+  constructor(options: FakeOptions) {
+    super();
+    this.#options = options;
+  }
+
+  writeHead(): this {
+    return this;
+  }
+
+  write(): boolean {
+    this.writableLength += this.#options.growth;
+    return this.#options.flushed;
+  }
+
+  end(): this {
+    this.writableEnded = true;
+    return this;
+  }
+
+  destroy(): this {
+    if (!this.destroyed) {
+      this.destroyed = true;
+      this.emit("close");
+    }
+    return this;
+  }
+}
+
+/** An event stream on a simulated timeline, without an HTTP server around it. */
+function standaloneStream(): { events: EventStream; time: SimulatedTime; db: DatabaseSync } {
+  const time = new SimulatedTime();
+  const db = openDatabase(":memory:");
+  const events = new EventStream({
+    queue: new Queue(db, { clock: time }),
+    metrics: new Metrics({ windowMs: 10_000 }),
+    clock: time,
+    scheduler: time,
+  });
+  return { events, time, db };
+}
 
 /** Opens `GET /api/events` and returns the response with a reader on its body. */
 async function openEvents(baseUrl: string): Promise<{ response: Response; reader: StreamReader }> {
@@ -139,5 +212,61 @@ describe("GET /api/events", () => {
     const refused = await fetch(`${service.baseUrl}/api/events`);
     expect(refused.status).toBe(503);
     expect(await refused.json()).toMatchObject({ error: "shutting_down" });
+  });
+
+  it("drops a client whose unsent buffer passes the threshold", async () => {
+    const { events, time, db } = standaloneStream();
+    const stalled = new FakeResponse({ flushed: false, growth: 1_024 });
+    events.handle(stalled as unknown as ServerResponse);
+    expect(events.clientCount).toBe(1);
+
+    for (let tick = 0; tick < 1_000 && events.clientCount === 1; tick += 1) {
+      await time.advance(STATS_INTERVAL_MS);
+    }
+    expect(events.clientCount).toBe(0);
+    expect(stalled.destroyed).toBe(true);
+    expect(stalled.writableLength).toBeGreaterThan(MAX_BUFFERED_BYTES);
+    expect(time.pendingCount()).toBe(0);
+    events.close();
+    db.close();
+  });
+
+  it("keeps a client at exactly the threshold and drops it one byte past", async () => {
+    const { events, time, db } = standaloneStream();
+    const slow = new FakeResponse({ flushed: false, growth: 0 });
+    events.handle(slow as unknown as ServerResponse);
+    slow.writableLength = MAX_BUFFERED_BYTES;
+    await time.advance(STATS_INTERVAL_MS);
+    expect(slow.destroyed).toBe(false);
+    expect(events.clientCount).toBe(1);
+
+    slow.writableLength = MAX_BUFFERED_BYTES + 1;
+    await time.advance(STATS_INTERVAL_MS);
+    expect(slow.destroyed).toBe(true);
+    expect(events.clientCount).toBe(0);
+    events.close();
+    db.close();
+  });
+
+  it("keeps a client that reports backpressure with a buffer under the threshold", async () => {
+    const { events, time, db } = standaloneStream();
+    const slow = new FakeResponse({ flushed: false, growth: 0 });
+    events.handle(slow as unknown as ServerResponse);
+    await time.advance(60_000);
+    expect(slow.destroyed).toBe(false);
+    expect(events.clientCount).toBe(1);
+    events.close();
+    db.close();
+  });
+
+  it("never drops a client that keeps up", async () => {
+    const { events, time, db } = standaloneStream();
+    const reader = new FakeResponse({ flushed: true, growth: 0 });
+    events.handle(reader as unknown as ServerResponse);
+    await time.advance(10 * 60_000);
+    expect(reader.destroyed).toBe(false);
+    expect(events.clientCount).toBe(1);
+    events.close();
+    db.close();
   });
 });

@@ -1,9 +1,44 @@
+import { request, type Server } from "node:http";
+
 import { afterEach, describe, expect, it } from "vitest";
 import fc from "fast-check";
 
-import { closeHarnesses, call, get, post, startHarness, type Harness } from "./support/harness.js";
+import { openDatabase, Queue } from "@jobflow/core";
+
+import { createHttpServer } from "../src/http.js";
+import { createRouter } from "../src/routes.js";
+import {
+  addressOf,
+  call,
+  closeHarnesses,
+  get,
+  post,
+  startHarness,
+  type Harness,
+} from "./support/harness.js";
 
 afterEach(closeHarnesses);
+
+/**
+ * Sends a `GET` whose request-target is written verbatim, so that the client
+ * does not normalise it first. Resolves with the status and the raw body.
+ */
+function rawGet(port: number, target: string): Promise<{ status: number; text: string }> {
+  return new Promise((resolve, reject) => {
+    const req = request({ host: "127.0.0.1", port, path: target, method: "GET" }, (res) => {
+      const chunks: Buffer[] = [];
+      res.on("data", (chunk: Buffer) => {
+        chunks.push(chunk);
+      });
+      res.on("end", () => {
+        resolve({ status: res.statusCode ?? 0, text: Buffer.concat(chunks).toString("utf8") });
+      });
+      res.on("error", reject);
+    });
+    req.on("error", reject);
+    req.end();
+  });
+}
 
 /** Narrows a parsed response body to an object for property access. */
 function fields(body: unknown): Record<string, unknown> {
@@ -359,5 +394,47 @@ describe("routing", () => {
       }),
       { numRuns: 60 },
     );
+  });
+});
+
+describe("malformed request targets", () => {
+  it.each(["//[", "http://[", "//[x/api/stats"])(
+    "answers 400 bad_request to %j without reporting an error",
+    async (target) => {
+      const db = openDatabase(":memory:");
+      const seen: unknown[] = [];
+      const server: Server = createHttpServer(createRouter(new Queue(db)), {
+        onError: (error) => {
+          seen.push(error);
+        },
+      });
+      await new Promise<void>((resolve) => {
+        server.listen(0, "127.0.0.1", resolve);
+      });
+      try {
+        const reply = await rawGet(addressOf(server).port, target);
+        expect(reply.status).toBe(400);
+        expect(JSON.parse(reply.text)).toEqual({
+          error: "bad_request",
+          message: "request target is malformed",
+        });
+        expect(seen).toHaveLength(0);
+      } finally {
+        server.closeAllConnections();
+        await new Promise<void>((resolve) => {
+          server.close(() => {
+            resolve();
+          });
+        });
+        db.close();
+      }
+    },
+  );
+
+  it("still answers well-formed raw targets", async () => {
+    const h = await startHarness();
+    const reply = await rawGet(addressOf(h.server).port, "/api/stats");
+    expect(reply.status).toBe(200);
+    expect(JSON.parse(reply.text)).toHaveProperty("byState");
   });
 });

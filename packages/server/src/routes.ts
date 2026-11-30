@@ -115,7 +115,7 @@ export function createRouter(
 ): RequestHandler {
   const routes = buildRoutes(services);
   return async (req, res) => {
-    const url = new URL(req.url ?? "/", "http://localhost");
+    const url = parseTarget(req.url);
     const candidates = routes.flatMap((route) => {
       const match = route.pattern.exec(url.pathname);
       return match === null ? [] : [{ route, params: match.slice(1) }];
@@ -147,6 +147,18 @@ export function createRouter(
       throw toHttpError(error);
     }
   };
+}
+
+/**
+ * Parses the request-target of a request. A target the URL parser rejects, such
+ * as one with an unclosed IPv6 bracket, is a client error rather than a fault.
+ */
+function parseTarget(target: string | undefined): URL {
+  try {
+    return new URL(target ?? "/", "http://localhost");
+  } catch {
+    throw new HttpError(400, "bad_request", "request target is malformed");
+  }
 }
 
 function buildRoutes(services: RouterServices): readonly Entry[] {
