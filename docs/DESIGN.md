@@ -148,7 +148,7 @@ export class Queue {
   heartbeat(lease: Pick<Lease,'jobId'|'token'>): number | null;  // new expiresAt, null if lease lost
   ack(lease: Pick<Lease,'jobId'|'token'>): boolean;              // false if stale token
   fail(lease: Pick<Lease,'jobId'|'token'>, error: string): 'retry' | 'dead' | 'stale';
-  reclaimExpired(): number;                                      // jobs returned to queued (or dead)
+  reclaimExpired(queue?: string): number;                        // jobs returned to queued (or dead)
   get(id: number): Job | null;
   listDead(queue?: string, limit?: number): Job[];
   retryDead(id: number): boolean;
@@ -185,9 +185,9 @@ partial index is the final guard).
 `worker.ts`
 ```ts
 export type Handler = (payload: unknown, ctx: { attempt: number; signal: AbortSignal }) => Promise<void>;
-export interface WorkerOptions { id: string; queue: string; concurrency?: number; pollMs?: number; heartbeatMs?: number }
+export interface WorkerOptions { id: string; queue: string; concurrency?: number; pollMs?: number; heartbeatMs?: number; scheduler?: Scheduler }
 export class Worker {
-  constructor(q: Queue, handler: Handler, opts: WorkerOptions, clock?: Clock);
+  constructor(queue: Queue, handler: Handler, options: WorkerOptions);
   start(): void;
   stop(): Promise<void>;     // graceful: finish in-flight, stop claiming
   kill(): void;              // crash simulation: stop heartbeats, abandon leases, no ack
