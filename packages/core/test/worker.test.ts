@@ -3,6 +3,7 @@ import fc from "fast-check";
 
 import type { DatabaseSync } from "node:sqlite";
 
+import { advanceSimulation, ManualScheduler } from "./support/simulation.js";
 import {
   InvalidJobError,
   LeaseLostError,
@@ -12,7 +13,6 @@ import {
   Worker,
   type Handler,
   type QueueOptions,
-  type Scheduler,
   type WorkerOptions,
 } from "../src/index.js";
 
@@ -25,63 +25,6 @@ afterEach(() => {
 });
 
 const START = 1_000_000;
-
-interface Timer {
-  readonly id: number;
-  readonly at: number;
-  readonly callback: () => void;
-}
-
-/**
- * Scheduler whose timers fire only when the simulation advances the clock.
- * Timers due at the same instant fire in creation order.
- */
-class ManualScheduler implements Scheduler {
-  readonly #clock: ManualClock;
-  #timers: Timer[] = [];
-  #nextId = 0;
-
-  constructor(clock: ManualClock) {
-    this.#clock = clock;
-  }
-
-  schedule(callback: () => void, delayMs: number): () => void {
-    const timer: Timer = {
-      id: this.#nextId++,
-      at: this.#clock.now() + delayMs,
-      callback,
-    };
-    this.#timers.push(timer);
-    return () => {
-      this.#timers = this.#timers.filter((pending) => pending !== timer);
-    };
-  }
-
-  /** Removes and returns the earliest timer due at or before `limit`. */
-  takeDue(limit: number): Timer | undefined {
-    let earliest: Timer | undefined;
-    for (const timer of this.#timers) {
-      if (
-        timer.at <= limit &&
-        (earliest === undefined ||
-          timer.at < earliest.at ||
-          (timer.at === earliest.at && timer.id < earliest.id))
-      ) {
-        earliest = timer;
-      }
-    }
-    if (earliest !== undefined) {
-      const due = earliest;
-      this.#timers = this.#timers.filter((pending) => pending !== due);
-    }
-    return earliest;
-  }
-}
-
-/** Lets every pending promise continuation run. */
-function settle(): Promise<void> {
-  return new Promise((resolve) => setImmediate(resolve));
-}
 
 interface Simulation {
   readonly queue: Queue;
@@ -107,19 +50,8 @@ function simulate(options: QueueOptions = {}): Simulation {
     clock,
     worker: (handler, workerOptions) =>
       new Worker(queue, handler, { ...workerOptions, scheduler }),
-    async advance(ms) {
-      const target = clock.now() + ms;
-      for (;;) {
-        await settle();
-        const timer = scheduler.takeDue(target);
-        if (timer === undefined) {
-          break;
-        }
-        clock.set(timer.at);
-        timer.callback();
-      }
-      clock.set(target);
-      await settle();
+    advance(ms) {
+      return advanceSimulation(clock, scheduler, ms);
     },
   };
 }
