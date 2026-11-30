@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import fc from "fast-check";
+
 import type { DatabaseSync } from "node:sqlite";
 
 import {
@@ -10,6 +11,7 @@ import {
   type Lease,
   type QueueOptions,
 } from "../src/index.js";
+import { unicodeText } from "./unicode-text.js";
 
 const opened: DatabaseSync[] = [];
 
@@ -372,6 +374,40 @@ describe("Queue.claim input validation", () => {
 
     expect(() => queue.claim("mail", "w".repeat(129))).toThrow(InvalidJobError);
     expect(claimOrFail(queue, "mail", "w".repeat(128)).owner).toHaveLength(128);
+  });
+
+  it.each(["\u0000", "a\u0000b", "w\u0000", "\u0000w"])(
+    "rejects owner %j that contains a NUL and leaves the job queued",
+    (owner) => {
+      const { db, queue } = setup();
+      const { job } = queue.enqueue({ queue: "mail", payload: 1 });
+
+      expect(() => queue.claim("mail", owner)).toThrow(/NUL/);
+      expect(queue.get(job.id)?.state).toBe("queued");
+      expect(eventsOf(db, job.id)).toHaveLength(1);
+    },
+  );
+
+  it("accepts owners without NUL and rejects owners with a NUL anywhere", () => {
+    fc.assert(
+      fc.property(
+        unicodeText({ minLength: 1, maxLength: 128 }),
+        unicodeText({ maxLength: 60 }),
+        fc.boolean(),
+        (text, extra, withNul) => {
+          const { queue } = setup();
+          queue.enqueue({ queue: "mail", payload: 1 });
+          const owner = withNul ? `${text}\u0000${extra}` : text;
+
+          if (withNul) {
+            expect(() => queue.claim("mail", owner)).toThrow(InvalidJobError);
+          } else {
+            expect(claimOrFail(queue, "mail", owner).owner).toBe(owner);
+          }
+        },
+      ),
+      { numRuns: 200 },
+    );
   });
 
   it("counts owner length in code points, not UTF-16 units", () => {

@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import fc from "fast-check";
+
 import type { DatabaseSync } from "node:sqlite";
 
 import {
@@ -10,6 +11,7 @@ import {
   Queue,
   type QueueOptions,
 } from "../src/index.js";
+import { unicodeText } from "./unicode-text.js";
 
 const opened: DatabaseSync[] = [];
 
@@ -259,6 +261,53 @@ describe("input validation", () => {
     expect(() =>
       queue.enqueue({ queue: "mail", payload: 1, idempotencyKey: 7 as unknown as string }),
     ).toThrow(InvalidJobError);
+  });
+
+  it("rejects an idempotency key with a NUL character and stores nothing", () => {
+    const { db, queue } = setup();
+    queue.enqueue({ queue: "mail", payload: 1, idempotencyKey: "a" });
+
+    expect(() =>
+      queue.enqueue({ queue: "mail", payload: 1, idempotencyKey: "a\u0000b" }),
+    ).toThrow(/NUL/);
+    expect(() => queue.enqueue({ queue: "mail", payload: 1, idempotencyKey: "\u0000" })).toThrow(
+      InvalidJobError,
+    );
+    expect(countRows(db, "jobs")).toBe(1);
+  });
+
+  it("accepts keys without NUL, round-trips them and deduplicates them", () => {
+    fc.assert(
+      fc.property(
+        unicodeText({ minLength: 1, maxLength: 128 }),
+        (key) => {
+          const { queue } = setup();
+          const first = queue.enqueue({ queue: "mail", payload: 1, idempotencyKey: key });
+          const second = queue.enqueue({ queue: "mail", payload: 2, idempotencyKey: key });
+
+          expect(first.job.idempotencyKey).toBe(key);
+          expect(second.created).toBe(false);
+          expect(second.job.id).toBe(first.job.id);
+        },
+      ),
+      { numRuns: 200 },
+    );
+  });
+
+  it("rejects every idempotency key that contains a NUL, wherever it is", () => {
+    fc.assert(
+      fc.property(
+        unicodeText({ maxLength: 60 }),
+        unicodeText({ maxLength: 60 }),
+        (before, after) => {
+          const { queue } = setup();
+          expect(() =>
+            queue.enqueue({ queue: "mail", payload: 1, idempotencyKey: `${before}\u0000${after}` }),
+          ).toThrow(InvalidJobError);
+        },
+      ),
+      { numRuns: 200 },
+    );
   });
 
   it.each([1.5, Number.NaN, Number.POSITIVE_INFINITY, 2 ** 53, "3"])(

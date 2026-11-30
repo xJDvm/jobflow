@@ -536,11 +536,16 @@ function validateQueueName(value: unknown): string {
 
 /**
  * Checks a short free-text field (idempotency key, lease owner): a string of
- * 1 to {@link MAX_TEXT_CHARACTERS} code points.
+ * 1 to {@link MAX_TEXT_CHARACTERS} code points with no NUL character. SQLite
+ * text ends at the first NUL when read back, so `"a\0b"` would otherwise read
+ * as `"a"` and collide with it.
  */
 function validateText(value: unknown, name: string): string {
   if (typeof value !== "string") {
     throw new InvalidJobError(`${name} must be a string`);
+  }
+  if (value.includes("\u0000")) {
+    throw new InvalidJobError(`${name} must not contain NUL (U+0000) characters`);
   }
   const characters = Array.from(value).length;
   if (characters < 1 || characters > MAX_TEXT_CHARACTERS) {
