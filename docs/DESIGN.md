@@ -66,7 +66,7 @@ flowchart LR
   P[producers] -- enqueue --> Q[(SQLite jobs)]
   W1[worker] -- claim / heartbeat / ack / fail --> Q
   W2[worker] -- claim / heartbeat / ack / fail --> Q
-  R[reaper] -- reclaimExpired --> Q
+  R[reclaimExpired] -- expired leases --> Q
   Q -- stats --> M[metrics] -- SSE --> D[dashboard]
   D -- kill worker / retry DLQ --> S[server API]
 ```
@@ -173,8 +173,10 @@ lease_token=?`. If zero rows change, the caller lost its lease (`null`,
 backoffDelay(attempts)` or to `dead` when `attempts >= max_attempts`.
 
 **Reclaim:** `state='running' AND lease_expires_at <= now` rows go back to
-`queued` (or `dead` if out of attempts) with an `expired` event. Run by a
-reaper timer every `leaseMs / 3`, and opportunistically at the start of `claim`.
+`queued` (or `dead` if out of attempts) with an `expired` event. Reclaim runs at
+the start of every `claim` (same transaction, for the claimed queue) and through
+the public `reclaimExpired([queue])`. Reaper periódico (un temporizador que
+reclama sin que nadie llame): pendiente (siguiente noche).
 
 **Idempotency:** `enqueue` with a key that already exists in that queue returns
 the existing job and `created: false` (inside the same transaction; the unique
@@ -191,8 +193,19 @@ export class Worker {
   kill(): void;              // crash simulation: stop heartbeats, abandon leases, no ack
 }
 ```
-Heartbeats every `heartbeatMs` (default `leaseMs / 3`); if a heartbeat returns
-`null` the handler's `AbortSignal` fires and the result is discarded.
+Heartbeats every `heartbeatMs`, which defaults to **10 000 ms fixed** (not
+`leaseMs / 3`). The worker does not know the queue's `leaseMs`, so `heartbeatMs`
+must be chosen well below the queue's lease (30 000 ms by default). If a
+heartbeat returns `null` the handler's `AbortSignal` fires and the result is
+discarded.
+
+**Contrato del handler:** el handler debe terminar o respetar `signal`. `signal`
+se aborta si un heartbeat detecta lease perdido o si se llama a `kill()`; en ambos
+casos el resultado se descarta. Un handler colgado retiene su lease (los
+heartbeats siguen mientras el handler no termina) y su plaza de concurrencia, y
+el job no se reclama. `stop()` espera a los trabajos en vuelo, así que un handler
+colgado también bloquea `stop()`. No hay timeout de handler en esta versión:
+pendiente.
 
 `metrics.ts` — `Metrics` keeps a ring buffer of completions (timestamp,
 latency) and computes throughput per second over a sliding window and
@@ -225,7 +238,7 @@ per-worker in-flight and the list of stuck jobs (running with lease expired).
 - Defaults: `HOST=127.0.0.1`, `PORT=8787`, DB file under `./data/` (gitignored),
   request timeout 10 s, `server.maxConnections` limit.
 - Demo pool: N workers with seeded random latency and failure probability; the
-  kill button calls `worker.kill()` so the lease expires and the reaper returns
+  kill button calls `worker.kill()` so the lease expires and `reclaimExpired` returns
   the job to the queue, which the dashboard shows as a "reclaimed" event.
 
 ### 3.4 `@jobflow/web`
