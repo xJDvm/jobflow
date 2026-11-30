@@ -6,3 +6,4 @@ export * from "./clock.js";
 export * from "./queue.js";
 export * from "./random.js";
 export * from "./schema.js";
+export * from "./worker.js";
