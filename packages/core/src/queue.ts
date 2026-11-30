@@ -66,9 +66,15 @@ const INSERT_TYPED_EVENT = `
   INSERT INTO job_events (job_id, type, worker, token, at, detail)
   VALUES (?, ?, ?, ?, ?, ?)
 `;
-/** Guards on the lease: the row must still be running under this fencing token. */
-const SELECT_RUNNING_LEASE =
-  "SELECT * FROM jobs WHERE id = ? AND state = 'running' AND lease_token = ?";
+/**
+ * Guards on the lease: the row must still be running under this fencing token,
+ * and the lease must not have expired (design §1). An expired lease is rejected
+ * even before the reaper has reclaimed it.
+ */
+const SELECT_RUNNING_LEASE = `
+  SELECT * FROM jobs
+  WHERE id = ? AND state = 'running' AND lease_token = ? AND lease_expires_at > ?
+`;
 /** Extends a lease only while it is still live (not expired, same token). */
 const HEARTBEAT_JOB = `
   UPDATE jobs
@@ -108,7 +114,7 @@ const EXPIRE_JOB_TO_DEAD = `
 const ACK_JOB = `
   UPDATE jobs
   SET state = 'succeeded', lease_expires_at = NULL, finished_at = ?, updated_at = ?
-  WHERE id = ? AND state = 'running' AND lease_token = ?
+  WHERE id = ? AND state = 'running' AND lease_token = ? AND lease_expires_at > ?
   RETURNING *
 `;
 const RETRY_JOB = `
@@ -466,18 +472,19 @@ export class Queue {
 
   /**
    * Marks a leased job as succeeded. Only the holder of the current fencing
-   * token can do this; a stale lease changes nothing.
+   * token can do this, and only while the lease is unexpired: a stale or expired
+   * lease changes nothing, even if no other worker has reclaimed the job yet.
    *
    * @param lease The job id and fencing token of the lease being acknowledged.
-   * @returns `true` if the job was running under that token and is now
-   *   `succeeded`, `false` otherwise.
+   * @returns `true` if the job was running under that token with a live lease
+   *   and is now `succeeded`, `false` otherwise.
    */
   ack(lease: Pick<Lease, "jobId" | "token">): boolean {
     const now = this.#options.clock.now();
     return runImmediate<boolean>(this.#db, () => {
       const row = this.#db
         .prepare(ACK_JOB)
-        .get(now, now, lease.jobId, lease.token);
+        .get(now, now, lease.jobId, lease.token, now);
       if (row === undefined) {
         return false;
       }
@@ -504,8 +511,8 @@ export class Queue {
    *
    * @param lease The job id and fencing token of the failing lease.
    * @param error Description of the failure, at most 64 KiB in UTF-8.
-   * @returns `'retry'`, `'dead'`, or `'stale'` when the lease was lost (nothing
-   *   changes in that case).
+   * @returns `'retry'`, `'dead'`, or `'stale'` when the lease was lost or has
+   *   expired (nothing changes in that case).
    * @throws InvalidJobError if `error` is not a string or exceeds 64 KiB.
    */
   fail(lease: Pick<Lease, "jobId" | "token">, error: string): FailOutcome {
@@ -516,7 +523,7 @@ export class Queue {
     return runImmediate<FailOutcome>(this.#db, () => {
       const row = this.#db
         .prepare(SELECT_RUNNING_LEASE)
-        .get(lease.jobId, lease.token);
+        .get(lease.jobId, lease.token, now);
       if (row === undefined) {
         return "stale";
       }

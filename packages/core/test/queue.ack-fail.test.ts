@@ -127,6 +127,27 @@ describe("Queue.ack", () => {
     expect(queue.get(job.id)?.state).toBe("succeeded");
   });
 
+  it("returns false for an expired lease that no one has reclaimed yet, and changes nothing", () => {
+    const { db, queue, clock } = setup();
+    const { job } = queue.enqueue({ queue: "mail", payload: 1 });
+    const lease = claimOrFail(queue, "mail", "w1");
+    clock.set(lease.expiresAt);
+    const before = queue.get(job.id);
+
+    expect(queue.ack(lease)).toBe(false);
+    expect(queue.get(job.id)).toEqual(before);
+    expect(eventTypes(db, job.id)).not.toContain("acked");
+  });
+
+  it("still accepts an ack in the last millisecond before the lease expires", () => {
+    const { queue, clock } = setup();
+    queue.enqueue({ queue: "mail", payload: 1 });
+    const lease = claimOrFail(queue, "mail", "w1");
+    clock.set(lease.expiresAt - 1);
+
+    expect(queue.ack(lease)).toBe(true);
+  });
+
   it("returns false for a job that was never claimed", () => {
     const { db, queue } = setup();
     const { job } = queue.enqueue({ queue: "mail", payload: 1 });
@@ -329,6 +350,18 @@ describe("Queue.fail dead-letter queue", () => {
 });
 
 describe("Queue.fail stale leases", () => {
+  it("returns stale for an expired lease that no one has reclaimed yet, and changes nothing", () => {
+    const { db, queue, clock } = setup({ rng: () => 0 });
+    const { job } = queue.enqueue({ queue: "mail", payload: 1 });
+    const lease = claimOrFail(queue, "mail", "w1");
+    clock.set(lease.expiresAt + 1);
+    const before = queue.get(job.id);
+
+    expect(queue.fail(lease, "late failure")).toBe("stale");
+    expect(queue.get(job.id)).toEqual(before);
+    expect(eventTypes(db, job.id)).not.toContain("failed");
+  });
+
   it("returns stale and changes nothing when the token is old", () => {
     const { db, queue } = setup();
     const { job } = queue.enqueue({ queue: "mail", payload: 1 });
