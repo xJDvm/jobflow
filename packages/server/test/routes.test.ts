@@ -309,6 +309,7 @@ describe("GET /api/stats", () => {
       dead: 0,
     });
     expect(fields(reply.body).stuck).toBe(0);
+    expect(fields(reply.body).reclaimed).toBe(0);
   });
 });
 

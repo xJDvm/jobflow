@@ -23,6 +23,7 @@ const VALID_EVENT: StatsEvent = {
   queue: {
     byState: { queued: 4, running: 2, succeeded: 10, dead: 1 },
     stuck: 0,
+    reclaimed: 7,
   },
   throughputPerSec: 2.5,
   latencyMs: { p50: 120, p95: 800, p99: null },
@@ -51,6 +52,7 @@ const eventArb: fc.Arbitrary<StatsEvent> = fc.record({
       dead: countArb,
     }),
     stuck: countArb,
+    reclaimed: countArb,
   }),
   throughputPerSec: fc.nat({ max: 8_000 }).map((n) => n / 8),
   latencyMs: fc.record({ p50: latencyArb, p95: latencyArb, p99: latencyArb }),
@@ -100,6 +102,34 @@ describe("parseStatsEvent", () => {
     expect(
       parseStatsEvent(JSON.stringify({ at, throughputPerSec, latencyMs, workers })),
     ).toBeNull();
+  });
+
+  it("rejects an event without a reclaimed count, or with an invalid one", () => {
+    const withReclaimed = (reclaimed: unknown): string =>
+      JSON.stringify({
+        ...VALID_EVENT,
+        queue: { ...VALID_EVENT.queue, reclaimed },
+      });
+    const withoutReclaimed = {
+      byState: VALID_EVENT.queue.byState,
+      stuck: VALID_EVENT.queue.stuck,
+    };
+    expect(
+      parseStatsEvent(JSON.stringify({ ...VALID_EVENT, queue: withoutReclaimed })),
+    ).toBeNull();
+    for (const invalid of [-1, 1.5, "7", null, Number.MAX_SAFE_INTEGER + 1, Number.NaN]) {
+      expect(parseStatsEvent(withReclaimed(invalid))).toBeNull();
+    }
+  });
+
+  it("accepts a reclaimed count of 0 and the largest safe integer", () => {
+    for (const reclaimed of [0, Number.MAX_SAFE_INTEGER]) {
+      const text = JSON.stringify({
+        ...VALID_EVENT,
+        queue: { ...VALID_EVENT.queue, reclaimed },
+      });
+      expect(parseStatsEvent(text)?.queue.reclaimed).toBe(reclaimed);
+    }
   });
 
   it("rejects negative and non-numeric throughput", () => {

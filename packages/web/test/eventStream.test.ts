@@ -14,7 +14,11 @@ const CONNECTING = 0;
 
 const STATS: StatsEvent = {
   at: 1,
-  queue: { byState: { queued: 0, running: 0, succeeded: 0, dead: 0 }, stuck: 0 },
+  queue: {
+    byState: { queued: 0, running: 0, succeeded: 0, dead: 0 },
+    stuck: 0,
+    reclaimed: 0,
+  },
   throughputPerSec: 1,
   latencyMs: { p50: null, p95: null, p99: null },
   workers: [],

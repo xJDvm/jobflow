@@ -152,7 +152,8 @@ const RETRY_DEAD_JOB = `
  */
 const SELECT_STATS = `
   SELECT queue, state, COUNT(*) AS jobs,
-         SUM(CASE WHEN state = 'running' AND lease_expires_at <= ? THEN 1 ELSE 0 END) AS stuck
+         SUM(CASE WHEN state = 'running' AND lease_expires_at <= ? THEN 1 ELSE 0 END) AS stuck,
+         (SELECT COUNT(*) FROM job_events WHERE type = 'expired') AS reclaimed
   FROM jobs
   GROUP BY queue, state
   ORDER BY queue, state
@@ -264,6 +265,12 @@ export interface QueueStats {
    * not yet reclaimed. Reading the stats never reclaims them.
    */
   stuck: number;
+  /**
+   * Total number of expired leases reclaimed so far, from the `expired` events
+   * in `job_events`. It only grows. Claims reclaim expired leases too, so this
+   * counts reclaims by both {@link Queue.claim} and {@link Queue.reclaimExpired}.
+   */
+  reclaimed: number;
 }
 
 /** Event types recorded in `job_events`. */
@@ -661,9 +668,9 @@ export class Queue {
   }
 
   /**
-   * Summarizes the jobs by state, by queue and as stuck. The snapshot is one
-   * read-only SQL statement, so it sees a consistent state of the database. It
-   * does not reclaim anything.
+   * Summarizes the jobs by state, by queue, as stuck and as reclaimed. The
+   * snapshot is one read-only SQL statement, so it sees a consistent state of
+   * the database. It does not reclaim anything.
    *
    * @param now Epoch milliseconds used to decide which leases have expired.
    *   Default: the clock's current time.
@@ -689,7 +696,11 @@ export class Queue {
       }
       entry.counts[state] += jobs;
     }
-    return { byState, byQueue, stuck };
+    // The subquery is uncorrelated, so every row carries the same count. No
+    // rows means no jobs, and events always reference a job, so none either.
+    const [first] = rows;
+    const reclaimed = first === undefined ? 0 : readInteger(first, "reclaimed");
+    return { byState, byQueue, stuck, reclaimed };
   }
 }
 

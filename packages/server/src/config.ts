@@ -12,6 +12,12 @@ export const DEFAULT_PORT = 8787;
 const MAX_DEMO_QUEUED = 1_000;
 /** Largest demo seed accepted in `DEMO_SEED`: a 32-bit unsigned integer. */
 const MAX_DEMO_SEED = 0xffff_ffff;
+/** Lease duration used unless `JOBFLOW_LEASE_MS` says otherwise, in milliseconds. */
+export const DEFAULT_LEASE_MS = 30_000;
+/** Shortest lease accepted in `JOBFLOW_LEASE_MS`, in milliseconds. */
+export const MIN_LEASE_MS = 1_000;
+/** Longest lease accepted in `JOBFLOW_LEASE_MS`, in milliseconds. */
+export const MAX_LEASE_MS = 300_000;
 
 const PORT_PATTERN = /^[0-9]{1,5}$/;
 const HOST_PATTERN = /^[A-Za-z0-9.:_[\]-]{1,255}$/;
@@ -33,6 +39,26 @@ export interface DemoConfig {
   readonly seed: number;
   /** Most demo jobs left waiting in the queue. */
   readonly maxQueued: number;
+}
+
+/**
+ * Reads `JOBFLOW_LEASE_MS`, the lease duration of the queue: an integer from
+ * 1000 to 300000 milliseconds, default 30000. An unset or empty variable uses
+ * the default.
+ *
+ * @param env Environment variables, usually `process.env`.
+ * @returns The lease duration in milliseconds.
+ * @throws RangeError if the variable is not a decimal integer in that range.
+ *   The message names the variable and never echoes the value.
+ */
+export function readLeaseMs(env: Readonly<Record<string, string | undefined>>): number {
+  return parseBoundedInteger(
+    env.JOBFLOW_LEASE_MS,
+    "JOBFLOW_LEASE_MS",
+    MIN_LEASE_MS,
+    MAX_LEASE_MS,
+    DEFAULT_LEASE_MS,
+  );
 }
 
 /**

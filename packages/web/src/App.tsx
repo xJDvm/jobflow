@@ -34,7 +34,7 @@ export function App(): ReactElement {
             <LatencyTiles latency={stats.latencyMs} />
             <ThroughputChart history={history} />
             <WorkersTable workers={stats.workers} />
-            <StuckJobs stuck={stats.queue.stuck} />
+            <StuckJobs stuck={stats.queue.stuck} reclaimed={stats.queue.reclaimed} />
             <DeadLetter deadCount={stats.queue.byState.dead} />
           </>
         )}

@@ -3,9 +3,13 @@ import fc from "fast-check";
 
 import {
   DEFAULT_HOST,
+  DEFAULT_LEASE_MS,
   DEFAULT_PORT,
+  MAX_LEASE_MS,
+  MIN_LEASE_MS,
   parsePort,
   readDemoConfig,
+  readLeaseMs,
   readListenConfig,
 } from "../src/config.js";
 
@@ -125,5 +129,59 @@ describe("readDemoConfig", () => {
         expect(() => readDemoConfig({ DEMO_WORKERS: String(workers) })).toThrow(RangeError);
       }),
     );
+  });
+});
+
+describe("readLeaseMs", () => {
+  it("uses 30000 ms when the variable is unset or empty", () => {
+    expect(DEFAULT_LEASE_MS).toBe(30_000);
+    expect(readLeaseMs({})).toBe(30_000);
+    expect(readLeaseMs({ JOBFLOW_LEASE_MS: "" })).toBe(30_000);
+  });
+
+  it("reads the lease duration", () => {
+    expect(readLeaseMs({ JOBFLOW_LEASE_MS: "1000" })).toBe(1_000);
+    expect(readLeaseMs({ JOBFLOW_LEASE_MS: "45000" })).toBe(45_000);
+    expect(readLeaseMs({ JOBFLOW_LEASE_MS: "300000" })).toBe(300_000);
+  });
+
+  it.each(["999", "0", "300001", "-1000", "1.5e3", "30s", " 30000", "9999999999999"])(
+    "rejects %j with the fixed message, which names the variable and does not echo the value",
+    (raw) => {
+      let message = "";
+      try {
+        readLeaseMs({ JOBFLOW_LEASE_MS: raw });
+      } catch (error) {
+        message = error instanceof Error ? error.message : "";
+      }
+      expect(message).toBe("JOBFLOW_LEASE_MS must be an integer from 1000 to 300000");
+    },
+  );
+
+  it("accepts every lease from the minimum to the maximum and rejects the rest", () => {
+    fc.assert(
+      fc.property(fc.integer({ min: MIN_LEASE_MS, max: MAX_LEASE_MS }), (leaseMs) => {
+        expect(readLeaseMs({ JOBFLOW_LEASE_MS: String(leaseMs) })).toBe(leaseMs);
+      }),
+    );
+    fc.assert(
+      fc.property(
+        fc.oneof(
+          fc.integer({ min: -1_000_000, max: MIN_LEASE_MS - 1 }),
+          fc.integer({ min: MAX_LEASE_MS + 1, max: 99_999_999 }),
+        ),
+        (leaseMs) => {
+          expect(() => readLeaseMs({ JOBFLOW_LEASE_MS: String(leaseMs) })).toThrow(RangeError);
+        },
+      ),
+    );
+  });
+
+  it("keeps the demo heartbeat, a third of the lease, below the lease at both ends", () => {
+    for (const leaseMs of [MIN_LEASE_MS, MAX_LEASE_MS]) {
+      const heartbeat = Math.floor(leaseMs / 3);
+      expect(heartbeat).toBeGreaterThan(0);
+      expect(heartbeat).toBeLessThan(leaseMs);
+    }
   });
 });

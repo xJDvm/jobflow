@@ -241,11 +241,11 @@ function toQueueSnapshot(value: unknown): QueueSnapshot | null {
     return null;
   }
   const byState = toStateCounts(value.byState);
-  const stuck = value.stuck;
-  if (byState === null || !isCount(stuck)) {
+  const { stuck, reclaimed } = value;
+  if (byState === null || !isCount(stuck) || !isCount(reclaimed)) {
     return null;
   }
-  return { byState, stuck };
+  return { byState, stuck, reclaimed };
 }
 
 function toStateCounts(value: unknown): StateCounts | null {

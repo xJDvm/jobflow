@@ -61,7 +61,12 @@ function zeroCounts(): StateCounts {
 describe("Queue.stats", () => {
   it("reports zero everywhere for an empty database", () => {
     const { queue } = setup();
-    expect(queue.stats()).toEqual({ byState: zeroCounts(), byQueue: [], stuck: 0 });
+    expect(queue.stats()).toEqual({
+      byState: zeroCounts(),
+      byQueue: [],
+      stuck: 0,
+      reclaimed: 0,
+    });
   });
 
   it("counts jobs by state, and by state within each queue", () => {
@@ -84,6 +89,7 @@ describe("Queue.stats", () => {
         { queue: "mail", counts: { queued: 0, running: 1, succeeded: 1, dead: 1 } },
       ],
       stuck: 0,
+      reclaimed: 0,
     });
   });
 
@@ -163,6 +169,50 @@ describe("Queue.stats", () => {
     });
   });
 
+  it("counts a reclaimed lease once, whether a claim or reclaimExpired takes it back", () => {
+    const { queue, clock } = setup();
+    queue.enqueue({ queue: "mail", payload: 1 });
+    queue.enqueue({ queue: "mail", payload: 2 });
+    claimOrFail(queue, "mail", "w0");
+    clock.advance(LEASE_MS);
+    expect(queue.stats().reclaimed).toBe(0);
+
+    claimOrFail(queue, "mail", "w1");
+    expect(queue.stats()).toMatchObject({ reclaimed: 1, stuck: 0 });
+
+    clock.advance(LEASE_MS);
+    expect(queue.reclaimExpired()).toBe(1);
+    expect(queue.stats().reclaimed).toBe(2);
+  });
+
+  it("keeps counting reclaims of jobs that went dead, and of queues not claimed", () => {
+    const { queue, clock } = setup();
+    queue.enqueue({ queue: "mail", payload: 1, maxAttempts: 1 });
+    queue.enqueue({ queue: "billing", payload: 2 });
+    claimOrFail(queue, "mail", "w0");
+    claimOrFail(queue, "billing", "w0");
+    clock.advance(LEASE_MS);
+
+    expect(queue.reclaimExpired("mail")).toBe(1);
+    expect(queue.stats()).toMatchObject({
+      byState: { queued: 0, running: 1, succeeded: 0, dead: 1 },
+      reclaimed: 1,
+    });
+    expect(queue.reclaimExpired("billing")).toBe(1);
+    expect(queue.stats().reclaimed).toBe(2);
+  });
+
+  it("does not count a stale lease that was acked or heartbeated in time", () => {
+    const { queue, clock } = setup();
+    queue.enqueue({ queue: "mail", payload: 1 });
+    const lease = claimOrFail(queue, "mail", "w0");
+    clock.advance(LEASE_MS - 1);
+    queue.ack(lease);
+    clock.advance(LEASE_MS);
+    expect(queue.reclaimExpired()).toBe(0);
+    expect(queue.stats().reclaimed).toBe(0);
+  });
+
   it("uses the given time for expiry, and the clock when no time is given", () => {
     const { queue } = setup();
     queue.enqueue({ queue: "mail", payload: 1 });
@@ -171,6 +221,7 @@ describe("Queue.stats", () => {
     expect(queue.stats(START + LEASE_MS - 1).stuck).toBe(0);
     expect(queue.stats(START + LEASE_MS).stuck).toBe(1);
     expect(queue.stats().stuck).toBe(0);
+    expect(queue.stats().reclaimed).toBe(0);
   });
 
   it("rejects a time that is not a safe integer", () => {
@@ -210,10 +261,32 @@ const actionArbitrary: fc.Arbitrary<Action> = fc.oneof(
 );
 
 /**
- * Counts the jobs one at a time with `get`, the same way a reader of the table
- * would, and returns what `stats` must report for them.
+ * Returns the queue name of every running job whose lease has expired at `now`,
+ * read one job at a time. Each of them is reclaimed by the next claim of its
+ * queue or by the next reclaimExpired.
  */
-function expectedStats(queue: Queue, ids: readonly number[], now: number): QueueStats {
+function expiredRunningQueues(queue: Queue, ids: readonly number[], now: number): string[] {
+  const names: string[] = [];
+  for (const id of ids) {
+    const job = queue.get(id);
+    if (job?.state === "running" && job.leaseExpiresAt !== null && job.leaseExpiresAt <= now) {
+      names.push(job.queue);
+    }
+  }
+  return names;
+}
+
+/**
+ * Counts the jobs one at a time with `get`, the same way a reader of the table
+ * would, and returns what `stats` must report for them. `reclaimed` is the
+ * number of reclaims the model has seen so far.
+ */
+function expectedStats(
+  queue: Queue,
+  ids: readonly number[],
+  now: number,
+  reclaimed: number,
+): QueueStats {
   const byState = zeroCounts();
   const byName = new Map<string, StateCounts>();
   let stuck = 0;
@@ -233,7 +306,7 @@ function expectedStats(queue: Queue, ids: readonly number[], now: number): Queue
   const byQueue = [...byName.entries()]
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
     .map(([name, counts]) => ({ queue: name, counts }));
-  return { byState, byQueue, stuck };
+  return { byState, byQueue, stuck, reclaimed };
 }
 
 describe("Queue.stats property", () => {
@@ -243,10 +316,12 @@ describe("Queue.stats property", () => {
         const { queue, clock } = setup({ maxAttempts: 2, backoff: { baseMs: 50, capMs: 400 } });
         const ids: number[] = [];
         const leases: Lease[] = [];
+        let reclaimed = 0;
         const pick = <T>(items: readonly T[], index: number): T | undefined =>
           items.length === 0 ? undefined : items[index % items.length];
 
         for (const action of actions) {
+          const expired = expiredRunningQueues(queue, ids, clock.now());
           switch (action.kind) {
             case "enqueue": {
               const { job } = queue.enqueue({
@@ -258,6 +333,8 @@ describe("Queue.stats property", () => {
               break;
             }
             case "claim": {
+              // A claim reclaims the expired leases of its queue before selecting.
+              reclaimed += expired.filter((name) => name === action.queue).length;
               const lease = queue.claim(action.queue, action.owner);
               if (lease !== null) {
                 leases.push(lease);
@@ -296,13 +373,14 @@ describe("Queue.stats property", () => {
               clock.advance(action.ms);
               break;
             case "reclaim":
+              reclaimed += expired.length;
               queue.reclaimExpired();
               break;
           }
 
           const now = clock.now();
           const stats = queue.stats();
-          expect(stats).toEqual(expectedStats(queue, ids, now));
+          expect(stats).toEqual(expectedStats(queue, ids, now, reclaimed));
           const total = JOB_STATES.reduce((sum, state) => sum + stats.byState[state], 0);
           expect(total).toBe(ids.length);
           for (const state of JOB_STATES) {

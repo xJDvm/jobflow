@@ -19,6 +19,8 @@ export interface QueueSnapshot {
   readonly byState: StateCounts;
   /** Running jobs whose lease expired but which were not reclaimed yet. */
   readonly stuck: number;
+  /** Expired leases reclaimed so far, in total. Only grows. */
+  readonly reclaimed: number;
 }
 
 /** Latency percentiles in milliseconds; `null` when the window is empty. */
